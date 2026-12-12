@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v2"
+local VERSION = "v3"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -32,7 +32,7 @@ local function stillCurrent() return G.NeonPulseRunId == RUN_ID end
 
 -- click when the ring's gap to the circle is this fraction of where it started
 -- (~0.06 s before it closes: Matcha's reads lag the game a little)
-local FIRE_RATIO = 0.07
+local FIRE_RATIO = 0.04
 local FIRE_MIN_GAP = 3       -- px: always fire once the ring is this close
 local MOVE_SETTLE = 0.008    -- s between moving the mouse and clicking
 local DEBUG = true
@@ -221,179 +221,125 @@ end
 -- notes
 -------------------------------------------------------------------------------
 --[[
-  notes[circleId] = { startGap, gap, ringSeen, clicked, seen, x, y, r }
-  movers[objId]   = { first = first gap seen to some circle }  (rings move)
+  v3: the v2 log mapped the game:
+    Arcade.NeonPulse.Field            the play area
+      Frame (181x181) + TextLabel "1"  a note's circle (number inside)
+      Frame (303x303 -> shrinking)     its ring, a sibling, same centre
+  and showed v1/v2 only looked twice a second: they read the whole screen
+  GUI (~3000 objects) every pass, and a ring closes in ~1 s. v3 reads only
+  Field (a handful of objects) every frame, and uses real sizes (they read
+  fine here) to tell when a ring has reached its circle.
 ]]
-local notes = {}
-local firstGap = {}   -- [circleId .. ">" .. objId] = gap when first seen
-
-local function isNumberLabel(obj)
-    local text = get(obj, "Text")
-    if type(text) ~= "string" then return false end
-    text = text:gsub("%s+", "")
-    return text:match("^%d%d?$") ~= nil and text ~= "0"
-end
-
-local playfields = {} -- [id] = object: parents of note containers (read directly too)
+local notes = {}      -- [circleId] = { number, firstSeen, seen, startRing, ring, ringSeen, clicked, cx, cy, size }
 local traceLines = 0
+
 local function children(obj)
     local ok, list = pcall(function() return obj:GetChildren() end)
     return ok and type(list) == "table" and list or {}
 end
-local function insideGame(obj)
-    if not gamePath then return true end
-    local n = fullName(obj)
-    return n:sub(1, #gamePath) == gamePath
+
+local function numberIn(frame)
+    for _, ch in ipairs(children(frame)) do
+        local text = get(ch, "Text")
+        if type(text) == "string" then
+            text = text:gsub("%s+", "")
+            if text:match("^%d%d?$") and text ~= "0" then return text end
+        end
+    end
+    return nil
 end
-local labelInside = {} -- [labelId] = bool (cached: GetFullName per label once)
 
-local function step(top, t)
-    -- Matcha caches child lists, so a new note can stay invisible to one
-    -- route for a while (v1 first saw some rings already nearly closed).
-    -- Read several routes and merge them by Address.
-    local lists, counts = {}, {}
-    lists[1] = descendants(top)
-    if gameFrame then lists[2] = descendants(gameFrame) end
-    local extra = {}
-    for _, pf in pairs(playfields) do
-        for _, ch in ipairs(children(pf)) do
-            extra[#extra + 1] = ch
-            for _, d in ipairs(descendants(ch)) do extra[#extra + 1] = d end
-        end
-    end
-    lists[3] = extra
-    local merged = {}
-    for i = 1, 3 do
-        counts[i] = lists[i] and #lists[i] or 0
-        for _, obj in ipairs(lists[i] or {}) do merged[#merged + 1] = obj end
-    end
-    local objs, seenIds = {}, {}
-    local labels = {}
-    for _, obj in ipairs(merged) do
+local function readField(field, t)
+    -- two routes, merged by Address: Field:GetChildren() and
+    -- NeonPulse:GetDescendants() (Matcha can serve a stale child list)
+    local seen, items = {}, {}
+    local function add(obj)
         local id = idOf(obj)
-        if not seenIds[id] then
-            seenIds[id] = true
-            local x, y = xy(get(obj, "AbsolutePosition"))
-            if x and not (x < 2 and y < 2) and get(obj, "Visible") ~= false then
-                local o = { obj = obj, id = id, x = x, y = y, text = get(obj, "Text") }
-                objs[#objs + 1] = o
-                if isNumberLabel(obj) then
-                    if labelInside[id] == nil then labelInside[id] = insideGame(obj) end
-                    if labelInside[id] then labels[#labels + 1] = o end
-                end
-            end
+        if seen[id] then return end
+        seen[id] = true
+        local x, y = xy(get(obj, "AbsolutePosition"))
+        local w, h = xy(get(obj, "AbsoluteSize"))
+        if x and w and w > 4 and get(obj, "Visible") ~= false then
+            items[#items + 1] = { obj = obj, id = id, x = x, y = y, w = w, h = h,
+                cx = x + w / 2, cy = y + h / 2 }
         end
     end
-
-    -- circles: the number labels' parents
-    local circles = {}
-    for _, lbl in ipairs(labels) do
-        local parent = get(lbl.obj, "Parent")
-        if parent then
-            local px, py = xy(get(parent, "AbsolutePosition"))
-            local cid = idOf(parent)
-            if px and not circles[cid] then
-                local holder = get(parent, "Parent")
-                local pf = holder and get(holder, "Parent")
-                if pf and not playfields[idOf(pf)] then
-                    playfields[idOf(pf)] = pf
-                    log("note found:", fullName(parent), "-> also reading", fullName(pf))
-                    -- one-time map of a note
-                    for _, d in ipairs(descendants(holder)) do
-                        local dx, dy = xy(get(d, "AbsolutePosition"))
-                        local sx, sy = xy(get(d, "AbsoluteSize"))
-                        log("   note part", fullName(d), tostring(get(d, "ClassName")), dx and math.floor(dx), dy and math.floor(dy),
-                            "size", sx and math.floor(sx), sy and math.floor(sy), "text", tostring(get(d, "Text")))
-                    end
-                end
-                local sx = xy(get(parent, "AbsoluteSize"))
-                circles[cid] = { id = cid, x = px, y = py, size = (sx and sx > 4) and sx or nil,
-                    number = lbl.text, labelId = lbl.id }
-            end
+    for _, ch in ipairs(children(field)) do add(ch) end
+    if gameFrame then
+        for _, d in ipairs(descendants(gameFrame)) do
+            if get(d, "Parent") == field or (get(get(d, "Parent"), "Name") == "Field") then add(d) end
         end
     end
+    return items
+end
 
-    for cid, c in pairs(circles) do
-        -- its ring: centred on it (dx ~ dy), up-left, and getting closer
-        local bestGap
-        for _, o in ipairs(objs) do
-            if o.id ~= cid and o.id ~= c.labelId and o.text == nil then
-                local dx, dy = c.x - o.x, c.y - o.y
-                if dx > -4 and dy > -4 and dx < 400 and math.abs(dx - dy) < 6 then
-                    local key = cid .. ">" .. o.id
-                    local g = math.max(dx, dy)
-                    local f = firstGap[key]
-                    if not f then firstGap[key] = { g = g, t = t }; f = firstGap[key] end
-                    f.last = t
-                    -- a ring shrinks: only count objects that have moved in
-                    if f.g - g >= 12 and (not bestGap or g < bestGap) then bestGap = g end
-                end
+local function step(field, t)
+    local items = readField(field, t)
+    local circles, rings = {}, {}
+    for _, it in ipairs(items) do
+        local num = numberIn(it.obj)
+        if num then it.number = num; circles[#circles + 1] = it
+        elseif get(it.obj, "Text") == nil then rings[#rings + 1] = it end
+    end
+
+    for _, c in ipairs(circles) do
+        -- its ring: same centre, bigger or equal
+        local ring
+        for _, r in ipairs(rings) do
+            if math.abs(r.cx - c.cx) < 6 and math.abs(r.cy - c.cy) < 6 and r.w >= c.w - 6 then
+                if not ring or r.w < ring.w then ring = r end
             end
         end
-
-        local n = notes[cid]
+        local n = notes[c.id]
         if not n then
-            n = { seen = t, firstSeen = t, number = c.number }
-            notes[cid] = n
+            n = { number = c.number, firstSeen = t }
+            notes[c.id] = n
         end
-        n.seen = t
-        n.x, n.y, n.size = c.x, c.y, c.size or n.size
-        if bestGap then
-            n.ringSeen = t
-            n.gap = bestGap
-            -- start gap: the biggest gap seen while it was moving
-            local start = 0
-            for key, f in pairs(firstGap) do
-                if key:sub(1, #cid + 1) == cid .. ">" and f.g > start and f.g < 400 then start = f.g end
-            end
-            if start > (n.startGap or 0) then n.startGap = start end
+        n.seen, n.cx, n.cy, n.size = t, c.cx, c.cy, c.w
+        if ring then
+            n.ring, n.ringSeen = ring.w, t
+            if not n.startRing or ring.w > n.startRing then n.startRing = ring.w end
         end
 
         if not n.clicked then
-            local fireGap = math.max(FIRE_MIN_GAP, (n.startGap or 0) * FIRE_RATIO)
             local why
-            if n.gap and n.ringSeen == t and n.gap <= fireGap then
-                why = "ring at gap " .. string.format("%.1f", n.gap)
-            elseif n.ringSeen and n.ringSeen < t and t - n.ringSeen < 0.25 and n.gap
-                and n.startGap and n.gap < n.startGap * 0.35 then
-                why = "ring gone (last gap " .. string.format("%.1f", n.gap) .. ")"
+            local travel = n.startRing and (n.startRing - c.w) or 0
+            local fireAt = c.w + math.max(FIRE_MIN_GAP, travel * FIRE_RATIO)
+            if ring and ring.w <= fireAt then
+                why = string.format("ring %.0f / circle %.0f", ring.w, c.w)
+            elseif not ring and n.ringSeen and t - n.ringSeen < 0.3 and n.ring
+                and n.ring - c.w < math.max(30, travel * 0.4) then
+                why = string.format("ring gone (last %.0f / circle %.0f)", n.ring, c.w)
             end
             if why then
-                -- aim at the centre: known size, or estimated from the ring
-                -- (rings start ~3x the circle's size: start gap ~ diameter)
-                local half = n.size and n.size / 2 or math.max(20, math.min(120, (n.startGap or 80) / 2))
-                local gx, gy = n.x + half, n.y + half
-                local ok, sx, sy = clickAt(gx, gy, t)
+                local ok, sx, sy = clickAt(c.cx, c.cy, t)
                 n.clicked = t
-                log(string.format("%.3f", t), "click note", n.number, why, "start", n.startGap and math.floor(n.startGap),
-                    "at gui", math.floor(gx), math.floor(gy), "screen", sx, sy, "ok", ok)
+                log(string.format("%.3f", t), "click note", n.number, why, "ring start", n.startRing and math.floor(n.startRing),
+                    "seen for", string.format("%.2f", t - n.firstSeen), "at", math.floor(c.cx), math.floor(c.cy),
+                    "screen", sx, sy, "ok", ok)
             end
         end
     end
 
-    if next(circles) and traceLines < 4000 then
+    if #circles > 0 and traceLines < 6000 then
         traceLines = traceLines + 1
         local parts = {}
-        for cid, c in pairs(circles) do
-            local n = notes[cid]
-            parts[#parts + 1] = string.format("%s:gap=%s%s", tostring(c.number), n and n.gap and string.format("%.0f", n.gap) or "-",
-                n and n.clicked and "(clicked)" or "")
+        for _, c in ipairs(circles) do
+            local n = notes[c.id]
+            parts[#parts + 1] = string.format("%s:c%.0f/r%s%s", c.number, c.w, n.ringSeen == t and string.format("%.0f", n.ring) or "-",
+                n.clicked and "*" or "")
         end
-        log(string.format("%.3f T routes=%d/%d/%d %s", t, counts[1], counts[2], counts[3], table.concat(parts, " ")))
+        log(string.format("%.3f T n=%d %s", t, #items, table.concat(parts, " ")))
     end
 
-    -- forget notes and pairings that are gone
-    for cid, n in pairs(notes) do
-        if t - n.seen > 1 then
+    for id, n in pairs(notes) do
+        if t - n.seen > 0.5 then
             if not n.clicked then
-                log(string.format("%.3f", t), "MISSED note", n.number, "never clicked: seen for",
-                    string.format("%.2f", n.seen - n.firstSeen), "s, last gap", n.gap, "start", n.startGap)
+                log(string.format("%.3f", t), "MISSED note", n.number, "seen", string.format("%.2f", n.seen - n.firstSeen),
+                    "s, last ring", n.ring, "circle", n.size, "start", n.startRing)
             end
-            notes[cid] = nil
+            notes[id] = nil
         end
-    end
-    for key, f in pairs(firstGap) do
-        if t - (f.last or f.t) > 1 then firstGap[key] = nil end
     end
     checkAim(t)
 end
@@ -404,51 +350,40 @@ end
 log("started", VERSION, "run", RUN_ID, "mousemoveabs:", type(mousemoveabs), "mouse1click:", type(mouse1click),
     "mouse1press:", type(mouse1press), "writefile:", type(writefile), "cursor read:", cursorGui())
 
-local lastFlush, wasFound, dumped = 0, false, {}
+local lastFlush, field, dumped, frames, rateAt = 0, nil, false, 0, 0
 while stillCurrent() do
     local t = clock()
     if t - lastFlush > 1 then lastFlush = t; flushLog() end
 
-    if not root or (t > rootCheckAt and get(root, "Parent") == nil) then
-        if t > rootCheckAt then
-            rootCheckAt = t + 1
-            local top, bpm, gf = findRoot()
-            if top then
-                root = top
-                rootPath = fullName(top)
-                gameFrame = gf
-                gamePath = gf and fullName(gf) or nil
-                local ignore = get(top, "IgnoreGuiInset")
-                setOffsetsFromGui(ignore == true)
-                log("found Neon Pulse in", rootPath, "via label", fullName(bpm), "IgnoreGuiInset", ignore)
-                -- v1's map ran out of lines before the game: map only the game
-                if not dumped[rootPath] then dumped[rootPath] = true; log("map of", gamePath); dumpTree(gameFrame or top) end
-            else
-                root = nil
-            end
+    -- find the game (a full PlayerGui scan, so only once a second while closed)
+    if field and (get(field, "Parent") == nil or get(gameFrame, "Parent") == nil) then
+        field = nil
+        log("Neon Pulse closed")
+        notes = {}
+    end
+    if not field and t > rootCheckAt then
+        rootCheckAt = t + 1
+        local top, bpm, gf = findRoot()
+        if gf then
+            gameFrame, gamePath = gf, fullName(gf)
+            local ok, f = pcall(function() return gf:FindFirstChild("Field") end)
+            field = ok and f or nil
+            log("found Neon Pulse:", gamePath, "Field:", field ~= nil, "via", fullName(bpm))
+            if field and not dumped then dumped = true; log("map of", gamePath); dumpTree(gf) end
         end
     end
-    if (root ~= nil) ~= wasFound then
-        wasFound = root ~= nil
-        if not wasFound then log("Neon Pulse not open"); notes = {}; firstGap = {}; playfields = {} end
-    end
 
-    if root then
-        local ok, err = pcall(step, root, t)
+    if field then
+        local ok, err = pcall(step, field, t)
         if not ok then log("ERROR", err) end
-        -- the song label must still be there (it goes when the game closes)
-        if t > rootCheckAt then
-            rootCheckAt = t + 1
-            local still = false
-            for _, obj in ipairs(descendants(root)) do
-                local text = get(obj, "Text")
-                if type(text) == "string" and text:find("BPM", 1, true) then still = true; break end
-            end
-            if not still then root = nil end
+        frames = frames + 1
+        if t - rateAt > 10 then
+            if rateAt > 0 then log(string.format("reads per second: %.0f", frames / (t - rateAt))) end
+            rateAt, frames = t, 0
         end
         wait_()
     else
-        wait_(0.1)
+        wait_(0.2)
     end
 end
 flushLog()
