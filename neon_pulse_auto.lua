@@ -29,10 +29,12 @@ local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.NeonPulseRunId = RUN_ID
 local function stillCurrent() return G.NeonPulseRunId == RUN_ID end
--- record mode: getgenv().NeonPulseRecord = true before loading. It doesn't
+-- record mode: _G.NeonPulseRecord = true before loading. It doesn't
 -- click: you play, and it logs the ring size at each of YOUR clicks and
 -- whether that note was hit, to find the game's real hit window.
-local RECORD = G.NeonPulseRecord == true
+-- (Matcha has no getgenv: "getgenv().NeonPulseRecord = true" errors with
+-- "attempt to call a nil value", so _G.NeonPulseRecord = true works too)
+local RECORD = G.NeonPulseRecord == true or _G.NeonPulseRecord == true
 
 -- v7: click once the ring has CLOSED (ring size = circle size). The v6
 -- trace: every click made with the ring ~15px from closing was ignored (the

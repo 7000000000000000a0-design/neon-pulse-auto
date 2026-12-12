@@ -10,7 +10,7 @@ Run in Matcha, then open Neon Pulse:
 loadstring(httpget("https://raw.githubusercontent.com/7000000000000000a0-design/neon-pulse-auto/main/neon_pulse_auto.lua"))()
 ```
 
-Running it again replaces the running copy. To stop it: `getgenv().NeonPulseRunId = "stop"`.
+Running it again replaces the running copy. To stop it: `_G.NeonPulseRunId = "stop"`.
 
 ## Calibration and record mode
 
@@ -19,11 +19,11 @@ The first notes calibrate the timing automatically: it tries click points from r
 Record mode never clicks. You play, and it logs the ring size at each of your clicks and whether that note was hit:
 
 ```lua
-getgenv().NeonPulseRecord = true
+_G.NeonPulseRecord = true
 loadstring(httpget("https://raw.githubusercontent.com/7000000000000000a0-design/neon-pulse-auto/main/neon_pulse_auto.lua"))()
 ```
 
-Set `getgenv().NeonPulseRecord = false` and load it again to go back to auto mode.
+Set `_G.NeonPulseRecord = false` and load it again to go back to auto mode.
 
 ## How it works
 
