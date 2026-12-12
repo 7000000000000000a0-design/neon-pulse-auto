@@ -22,13 +22,17 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v7"
+local VERSION = "v8"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.NeonPulseRunId = RUN_ID
 local function stillCurrent() return G.NeonPulseRunId == RUN_ID end
+-- record mode: getgenv().NeonPulseRecord = true before loading. It doesn't
+-- click: you play, and it logs the ring size at each of YOUR clicks and
+-- whether that note was hit, to find the game's real hit window.
+local RECORD = G.NeonPulseRecord == true
 
 -- v7: click once the ring has CLOSED (ring size = circle size). The v6
 -- trace: every click made with the ring ~15px from closing was ignored (the
@@ -319,6 +323,112 @@ local function scoreText()
     return table.concat(parts, " ")
 end
 
+-------------------------------------------------------------------------------
+-- v8: fresh ring size from memory
+-------------------------------------------------------------------------------
+--[[
+  Matcha's property reads (AbsoluteSize) run 0-80ms behind the game by a
+  varying amount, so clicks at the same read size landed at different real
+  moments: v4-v6 (read 195-197) hit ~45%, v7 (read 182-184) hit 25%.
+  Memory reads are current (the menu found the same). GuiObject.Size is a
+  UDim2 at +0x2C8: X.Scale float, X.Offset int, Y.Scale float, Y.Offset int.
+  ring/circle from memory x the circle's on-screen size = fresh ring size.
+]]
+local SIZE_OFFSET = 0x2C8
+local memOK = type(memory_read) == "function"
+local function memSize(obj)
+    if not memOK then return nil end
+    local addr = get(obj, "Address")
+    if type(addr) ~= "number" then return nil end
+    local ok, xs, xo = pcall(function()
+        return memory_read("float", addr + SIZE_OFFSET), memory_read("int", addr + SIZE_OFFSET + 4)
+    end)
+    if not ok then return nil end
+    return xs, xo
+end
+local memLogged = 0
+local function freshRing(ring, circle)
+    local rs, ro = memSize(ring.obj)
+    local cs, co = memSize(circle.obj)
+    if not rs or not cs then return nil end
+    local ratio
+    if math.abs(cs) > 1e-4 and math.abs(rs) > 1e-4 and math.abs(co) < 2 and math.abs(ro) < 2 then
+        ratio = rs / cs                       -- both sized by scale
+    elseif co > 4 and ro > 4 and math.abs(cs) < 1e-4 and math.abs(rs) < 1e-4 then
+        ratio = ro / co                       -- both sized in pixels
+    end
+    if memLogged < 3 then
+        memLogged = memLogged + 1
+        log("memory sizes: ring", rs, ro, "circle", cs, co, "-> ratio", ratio, "property ratio", ring.w / circle.w)
+    end
+    if not ratio or ratio < 0.8 or ratio > 5 then return nil end
+    -- sanity: must roughly agree with the (older) property read
+    if math.abs(ratio - ring.w / circle.w) > 0.6 then return nil end
+    return ratio * circle.w
+end
+
+-------------------------------------------------------------------------------
+-- v8: self-calibration
+-------------------------------------------------------------------------------
+-- Click points to try, as ring size / circle size. The first notes cycle
+-- through them and record which ones pop; then it keeps the best one.
+local TRY = { 1.30, 1.24, 1.18, 1.12, 1.06, 1.00 }
+local TRIES_EACH = 3
+local CALIB_FILE = "neon_pulse_calibration.txt"
+local calib = { tries = {}, hits = {}, best = nil, next = 1 }
+for i = 1, #TRY do calib.tries[i], calib.hits[i] = 0, 0 end
+pcall(function()
+    if type(readfile) == "function" then
+        local saved = tonumber(readfile(CALIB_FILE))
+        if saved and saved >= 0.9 and saved <= 1.6 then calib.best = saved end
+    end
+end)
+local function pickTarget()
+    if calib.best then return calib.best, nil end
+    -- the least-tried point, in turn
+    local idx, least
+    for k = 0, #TRY - 1 do
+        local i = (calib.next + k - 1) % #TRY + 1
+        if not least or calib.tries[i] < least then idx, least = i, calib.tries[i] end
+    end
+    calib.next = idx % #TRY + 1
+    return TRY[idx], idx
+end
+local function recordResult(idx, popped)
+    if not idx then return end
+    calib.tries[idx] = calib.tries[idx] + 1
+    if popped then calib.hits[idx] = calib.hits[idx] + 1 end
+    local parts = {}
+    for i = 1, #TRY do parts[#parts + 1] = string.format("%.2f:%d/%d", TRY[i], calib.hits[i], calib.tries[i]) end
+    log("  calibration", table.concat(parts, " "))
+    for i = 1, #TRY do if calib.tries[i] < TRIES_EACH then return end end
+    -- all tried: best hit rate; ties -> the middle of the tied run
+    local bestRate = -1
+    for i = 1, #TRY do bestRate = math.max(bestRate, calib.hits[i] / calib.tries[i]) end
+    local tied = {}
+    for i = 1, #TRY do if calib.hits[i] / calib.tries[i] == bestRate then tied[#tied + 1] = i end end
+    calib.best = TRY[tied[math.floor((#tied + 1) / 2)]]
+    log("CALIBRATED: clicking at ring/circle", calib.best, string.format("(hit rate %.0f%%)", bestRate * 100))
+    if type(writefile) == "function" then pcall(writefile, CALIB_FILE, tostring(calib.best)) end
+end
+
+local VK_LBUTTON = 0x01
+local function mouseDown()
+    if type(iskeypressed) == "function" then
+        local ok, v = pcall(iskeypressed, VK_LBUTTON)
+        if ok and type(v) == "boolean" then return v end
+    end
+    if type(ismouse1pressed) == "function" then
+        local ok, v = pcall(ismouse1pressed)
+        if ok and type(v) == "boolean" then return v end
+    end
+    local ok, v = pcall(function() return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) end)
+    if ok then return v == true end
+    return false
+end
+local wasDown = false
+local recordStats = {} -- [bucket] = { hits, tries }
+
 local function step(field, t)
     local items = readField(field, t)
     local circles, rings = {}, {}
@@ -342,7 +452,10 @@ local function step(field, t)
             notes[c.id] = n
         end
         n.seen, n.cx, n.cy, n.size = t, c.cx, c.cy, c.w
+        if not n.baseSize then n.baseSize = c.w end
         if ring then
+            local fresh = freshRing(ring, c)
+            n.fresh = fresh
             n.ring, n.ringSeen = ring.w, t
             if not n.startRing or ring.w > n.startRing then n.startRing = ring.w end
         end
@@ -350,15 +463,18 @@ local function step(field, t)
         if not n.clicked then
             local why
             local travel = n.startRing and (n.startRing - c.w) or 0
-            local fireAt = c.w + math.max(FIRE_MIN_GAP, travel * FIRE_RATIO)
-            if ring and ring.w <= fireAt then
-                why = string.format("ring %.0f / circle %.0f", ring.w, c.w)
+            if not n.target then n.target, n.targetIdx = pickTarget() end
+            local fireAt = c.w * n.target
+            local now = n.fresh or (ring and ring.w)
+            if ring and now and now <= fireAt then
+                why = string.format("ring %.0f (%s) / circle %.0f, target %.2f", now, n.fresh and "memory" or "property", c.w, n.target)
             elseif not ring and n.ringSeen and t - n.ringSeen < 0.3 and n.ring
                 and n.ring - c.w < math.max(20, travel * 0.1) then
                 -- v4: only if the ring was nearly closed (v3 clicked a note
                 -- whose ring vanished at 302/182, far too early)
                 why = string.format("ring gone (last %.0f / circle %.0f)", n.ring, c.w)
             end
+            if why and RECORD then why = nil end
             if why then
                 local ok, sx, sy = clickAt(c.cx, c.cy, t)
                 n.scoreBefore = scoreText()
@@ -370,6 +486,33 @@ local function step(field, t)
         end
     end
 
+    if RECORD then
+        local down = mouseDown()
+        if down and not wasDown then
+            -- your click: the unclicked note under the cursor (or the next due)
+            local mx, my = cursorGui()
+            local pick, pickD
+            for _, c in ipairs(circles) do
+                local n = notes[c.id]
+                if not n.clicked then
+                    local d = mx and math.sqrt((n.cx - mx) ^ 2 + (n.cy - my) ^ 2) or (n.ring or 999)
+                    if not pickD or d < pickD then pick, pickD = n, d end
+                end
+            end
+            if pick then
+                pick.clicked = t
+                pick.userRatio = (pick.ringSeen == t and (pick.fresh or pick.ring) or pick.baseSize or 182) / (pick.baseSize or 182)
+                pick.target = pick.userRatio
+                log(string.format("%.3f", t), "YOUR click on note", pick.number, string.format("ring/circle %.3f", pick.userRatio),
+                    pick.ringSeen == t and (pick.fresh and "(memory)" or "(property)") or "(ring already gone)",
+                    "cursor", mx and math.floor(mx), my and math.floor(my), "note at", math.floor(pick.cx), math.floor(pick.cy))
+            else
+                log(string.format("%.3f", t), "YOUR click: no note on screen")
+            end
+        end
+        wasDown = down
+    end
+
     -- park the cursor on the next note to close (the unclicked one with the
     -- smallest ring), so it is already there when the click comes
     local nextNote
@@ -377,7 +520,7 @@ local function step(field, t)
         local n = notes[c.id]
         if not n.clicked and n.ringSeen == t and (not nextNote or n.ring < nextNote.ring) then nextNote = n end
     end
-    if nextNote then moveTo(nextNote.cx, nextNote.cy) end
+    if nextNote and not RECORD then moveTo(nextNote.cx, nextNote.cy) end
 
     if #circles > 0 and traceLines < 6000 and t - (G.NeonPulseTraceAt or 0) > 0.03 then
         G.NeonPulseTraceAt = t
@@ -385,13 +528,25 @@ local function step(field, t)
         local parts = {}
         for _, c in ipairs(circles) do
             local n = notes[c.id]
-            parts[#parts + 1] = string.format("%s:c%.0f/r%s%s", c.number, c.w, n.ringSeen == t and string.format("%.0f", n.ring) or "-",
+            parts[#parts + 1] = string.format("%s:c%.0f/r%s/m%s%s", c.number, c.w, n.ringSeen == t and string.format("%.0f", n.ring) or "-",
+                n.ringSeen == t and n.fresh and string.format("%.0f", n.fresh) or "-",
                 n.clicked and "*" or "")
         end
         log(string.format("%.3f T n=%d %s", t, #items, table.concat(parts, " ")))
     end
 
     for id, n in pairs(notes) do
+        if n.clicked and not n.popChecked then
+            if n.size and n.baseSize and n.size > n.baseSize * 1.04 then
+                n.popChecked = true
+                log("  note", n.number, "POP (hit) at ring/circle", n.target)
+                if RECORD then G.NeonPulseRecordHits = (G.NeonPulseRecordHits or 0) + 1 else recordResult(n.targetIdx, true) end
+            elseif t - n.clicked > 0.3 then
+                n.popChecked = true
+                log("  note", n.number, "no pop (miss) at ring/circle", n.target)
+                if not RECORD then recordResult(n.targetIdx, false) end
+            end
+        end
         if n.clicked and not n.judged and t - n.clicked > 0.25 then
             n.judged = true
             log("  note", n.number, "score before", n.scoreBefore, "after", scoreText())
@@ -410,7 +565,7 @@ end
 -------------------------------------------------------------------------------
 -- main loop
 -------------------------------------------------------------------------------
-log("started", VERSION, "run", RUN_ID, "mousemoveabs:", type(mousemoveabs), "mouse1click:", type(mouse1click),
+log("started", VERSION, RECORD and "RECORD MODE (no auto clicks)" or "auto mode", "memory_read:", type(memory_read), "run", RUN_ID, "mousemoveabs:", type(mousemoveabs), "mouse1click:", type(mouse1click),
     "mouse1press:", type(mouse1press), "writefile:", type(writefile), "cursor read:", cursorGui())
 
 local lastFlush, field, dumped, frames, rateAt = 0, nil, false, 0, 0
