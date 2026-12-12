@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v8"
+local VERSION = "v9"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -242,6 +242,19 @@ local function clickAt(gx, gy, t)
         log(string.format("  waited %.0fms for the cursor to settle", (untilT - clock()) * 1000))
         while clock() < untilT do end
     end
+    -- v9: record mode showed YOUR clicks register every time (41 in a row,
+    -- ring 0.98-1.27 x circle) while the script's mostly didn't, at the same
+    -- timing. mousemoveabs jumps the cursor without the move events Roblox
+    -- tracks the mouse by, so a click right after could be judged at an old
+    -- spot. Nudge the cursor with real relative moves just before clicking.
+    local function spin(d) local u = clock() + d; while clock() < u do end end
+    if type(mousemoverel) == "function" then
+        pcall(mousemoverel, 1, 1); spin(0.008)
+        pcall(mousemoverel, -1, -1); spin(0.012)
+    elseif type(mousemoveabs) == "function" then
+        pcall(mousemoveabs, sx + 1, sy + 1); spin(0.008)
+        pcall(mousemoveabs, sx, sy); spin(0.012)
+    end
     local ok = false
     if type(mouse1press) == "function" and type(mouse1release) == "function" then
         ok = pcall(mouse1press)
@@ -385,7 +398,11 @@ pcall(function()
         if saved and saved >= 0.9 and saved <= 1.6 then calib.best = saved end
     end
 end)
+-- v9: your own hits (record mode) scored 300 with the ring at 0.98-1.10 x
+-- the circle, so click in the middle of that. No more trial clicks.
+local CLICK_AT = 1.05
 local function pickTarget()
+    if true then return CLICK_AT, nil end
     if calib.best then return calib.best, nil end
     -- the least-tried point, in turn
     local idx, least
@@ -481,6 +498,8 @@ local function step(field, t)
                 local ok, sx, sy = clickAt(c.cx, c.cy, t)
                 n.scoreBefore = scoreText()
                 n.clicked = t
+                n.lastClick = clock()
+                n.clickCount = 1
                 log(string.format("%.3f", t), "click note", n.number, why, "ring start", n.startRing and math.floor(n.startRing),
                     "seen for", string.format("%.2f", t - n.firstSeen), "at", math.floor(c.cx), math.floor(c.cy),
                     "screen", sx, sy, "ok", ok)
@@ -541,9 +560,17 @@ local function step(field, t)
         if n.clicked and not n.popChecked then
             if n.size and n.baseSize and n.size > n.baseSize * 1.04 then
                 n.popChecked = true
-                log("  note", n.number, "POP (hit) at ring/circle", n.target)
+                log("  note", n.number, "POP (hit) at ring/circle", n.target, "after", n.clickCount or 1, "click(s)")
                 if RECORD then G.NeonPulseRecordHits = (G.NeonPulseRecordHits or 0) + 1 else recordResult(n.targetIdx, true) end
-            elseif t - n.clicked > 0.3 then
+            elseif not RECORD and (n.clickCount or 1) < 4 and t - n.lastClick > 0.09 and n.seen == t
+                and (not n.ring or n.ringSeen ~= t or n.ring <= n.baseSize * 1.25) then
+                -- not taken: the game ignores clicks that don't register (no
+                -- penalty) and the closed ring stays clickable ~0.25s, so retry
+                n.clickCount = (n.clickCount or 1) + 1
+                local ok = clickAt(n.cx, n.cy, t)
+                n.lastClick = clock()
+                log(string.format("%.3f", t), "  retry", n.clickCount, "on note", n.number, "ok", ok)
+            elseif t - (n.lastClick or n.clicked) > 0.3 then
                 n.popChecked = true
                 log("  note", n.number, "no pop (miss) at ring/circle", n.target)
                 if not RECORD then recordResult(n.targetIdx, false) end
