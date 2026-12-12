@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v6"
+local VERSION = "v7"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -30,10 +30,13 @@ local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tost
 G.NeonPulseRunId = RUN_ID
 local function stillCurrent() return G.NeonPulseRunId == RUN_ID end
 
--- click when the ring's gap to the circle is this fraction of where it started
--- (~0.06 s before it closes: Matcha's reads lag the game a little)
-local FIRE_RATIO = 0.04
-local FIRE_MIN_GAP = 3       -- px: always fire once the ring is this close
+-- v7: click once the ring has CLOSED (ring size = circle size). The v6
+-- trace: every click made with the ring ~15px from closing was ignored (the
+-- ring then sat closed on the circle ~0.25s with no reaction), and the hits
+-- were only clicks Matcha's read lag happened to push past the close. The
+-- hit window is the ~0.25s after the ring closes.
+local FIRE_RATIO = 0
+local FIRE_MIN_GAP = 2       -- px: the ring counts as closed within this
 -- v5: the v4 log showed about half the clicks never reached their note
 -- (no pop, the ring sat closed until it expired): 8ms after moving, Roblox
 -- still had the old cursor position. Now the cursor is parked on the next
