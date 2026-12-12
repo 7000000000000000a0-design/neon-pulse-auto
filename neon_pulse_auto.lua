@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v1"
+local VERSION = "v2"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -101,6 +101,7 @@ end
 
 -- the ScreenGui holding a "... BPM" label
 local root, rootPath, rootCheckAt = nil, nil, 0
+local gameFrame, gamePath -- Arcade.NeonPulse
 local function fullName(obj)
     local ok, n = pcall(function() return obj:GetFullName() end)
     return ok and n or tostring(get(obj, "Name"))
@@ -119,7 +120,14 @@ local function findRoot()
                 node = parent
                 top = node
             end
-            return top, obj
+            -- the game's own frame: the label's ancestor named NeonPulse
+            local game_, node2 = nil, obj
+            for _ = 1, 40 do
+                if node2 == nil or node2 == top then break end
+                if get(node2, "Name") == "NeonPulse" then game_ = node2; break end
+                node2 = get(node2, "Parent")
+            end
+            return top, obj, game_
         end
     end
     return nil
@@ -167,10 +175,11 @@ end
 
 -- offset from GUI coordinates to mousemoveabs coordinates: starts at the
 -- Roblox top bar (58px) and corrects itself from where the cursor really lands
-local offX, offY = 0, 58
-local function setOffsetsFromGui(guiInsetIgnored)
-    if guiInsetIgnored then offY = 0 end
-end
+-- v1 log: this game's GUI coordinates already match the screen (the window
+-- sits at GUI y 61, where it is on screen); starting at +58 aimed the first
+-- clicks 58px low until the correction caught up.
+local offX, offY = 0, 0
+local function setOffsetsFromGui() end
 local pendingCheck -- { gx, gy, at }
 local function checkAim(t)
     if not pendingCheck or t - pendingCheck.at < 0.12 then return end
@@ -225,12 +234,42 @@ local function isNumberLabel(obj)
     return text:match("^%d%d?$") ~= nil and text ~= "0"
 end
 
+local playfields = {} -- [id] = object: parents of note containers (read directly too)
+local traceLines = 0
+local function children(obj)
+    local ok, list = pcall(function() return obj:GetChildren() end)
+    return ok and type(list) == "table" and list or {}
+end
+local function insideGame(obj)
+    if not gamePath then return true end
+    local n = fullName(obj)
+    return n:sub(1, #gamePath) == gamePath
+end
+local labelInside = {} -- [labelId] = bool (cached: GetFullName per label once)
+
 local function step(top, t)
-    -- one read of everything (Matcha returns new objects each read, so
-    -- de-duplicate by Address)
+    -- Matcha caches child lists, so a new note can stay invisible to one
+    -- route for a while (v1 first saw some rings already nearly closed).
+    -- Read several routes and merge them by Address.
+    local lists, counts = {}, {}
+    lists[1] = descendants(top)
+    if gameFrame then lists[2] = descendants(gameFrame) end
+    local extra = {}
+    for _, pf in pairs(playfields) do
+        for _, ch in ipairs(children(pf)) do
+            extra[#extra + 1] = ch
+            for _, d in ipairs(descendants(ch)) do extra[#extra + 1] = d end
+        end
+    end
+    lists[3] = extra
+    local merged = {}
+    for i = 1, 3 do
+        counts[i] = lists[i] and #lists[i] or 0
+        for _, obj in ipairs(lists[i] or {}) do merged[#merged + 1] = obj end
+    end
     local objs, seenIds = {}, {}
     local labels = {}
-    for _, obj in ipairs(descendants(top)) do
+    for _, obj in ipairs(merged) do
         local id = idOf(obj)
         if not seenIds[id] then
             seenIds[id] = true
@@ -238,7 +277,10 @@ local function step(top, t)
             if x and not (x < 2 and y < 2) and get(obj, "Visible") ~= false then
                 local o = { obj = obj, id = id, x = x, y = y, text = get(obj, "Text") }
                 objs[#objs + 1] = o
-                if isNumberLabel(obj) then labels[#labels + 1] = o end
+                if isNumberLabel(obj) then
+                    if labelInside[id] == nil then labelInside[id] = insideGame(obj) end
+                    if labelInside[id] then labels[#labels + 1] = o end
+                end
             end
         end
     end
@@ -251,6 +293,19 @@ local function step(top, t)
             local px, py = xy(get(parent, "AbsolutePosition"))
             local cid = idOf(parent)
             if px and not circles[cid] then
+                local holder = get(parent, "Parent")
+                local pf = holder and get(holder, "Parent")
+                if pf and not playfields[idOf(pf)] then
+                    playfields[idOf(pf)] = pf
+                    log("note found:", fullName(parent), "-> also reading", fullName(pf))
+                    -- one-time map of a note
+                    for _, d in ipairs(descendants(holder)) do
+                        local dx, dy = xy(get(d, "AbsolutePosition"))
+                        local sx, sy = xy(get(d, "AbsoluteSize"))
+                        log("   note part", fullName(d), tostring(get(d, "ClassName")), dx and math.floor(dx), dy and math.floor(dy),
+                            "size", sx and math.floor(sx), sy and math.floor(sy), "text", tostring(get(d, "Text")))
+                    end
+                end
                 local sx = xy(get(parent, "AbsoluteSize"))
                 circles[cid] = { id = cid, x = px, y = py, size = (sx and sx > 4) and sx or nil,
                     number = lbl.text, labelId = lbl.id }
@@ -316,9 +371,26 @@ local function step(top, t)
         end
     end
 
+    if next(circles) and traceLines < 4000 then
+        traceLines = traceLines + 1
+        local parts = {}
+        for cid, c in pairs(circles) do
+            local n = notes[cid]
+            parts[#parts + 1] = string.format("%s:gap=%s%s", tostring(c.number), n and n.gap and string.format("%.0f", n.gap) or "-",
+                n and n.clicked and "(clicked)" or "")
+        end
+        log(string.format("%.3f T routes=%d/%d/%d %s", t, counts[1], counts[2], counts[3], table.concat(parts, " ")))
+    end
+
     -- forget notes and pairings that are gone
     for cid, n in pairs(notes) do
-        if t - n.seen > 1 then notes[cid] = nil end
+        if t - n.seen > 1 then
+            if not n.clicked then
+                log(string.format("%.3f", t), "MISSED note", n.number, "never clicked: seen for",
+                    string.format("%.2f", n.seen - n.firstSeen), "s, last gap", n.gap, "start", n.startGap)
+            end
+            notes[cid] = nil
+        end
     end
     for key, f in pairs(firstGap) do
         if t - (f.last or f.t) > 1 then firstGap[key] = nil end
@@ -340,14 +412,17 @@ while stillCurrent() do
     if not root or (t > rootCheckAt and get(root, "Parent") == nil) then
         if t > rootCheckAt then
             rootCheckAt = t + 1
-            local top, bpm = findRoot()
+            local top, bpm, gf = findRoot()
             if top then
                 root = top
                 rootPath = fullName(top)
+                gameFrame = gf
+                gamePath = gf and fullName(gf) or nil
                 local ignore = get(top, "IgnoreGuiInset")
                 setOffsetsFromGui(ignore == true)
                 log("found Neon Pulse in", rootPath, "via label", fullName(bpm), "IgnoreGuiInset", ignore)
-                if not dumped[rootPath] then dumped[rootPath] = true; dumpTree(top) end
+                -- v1's map ran out of lines before the game: map only the game
+                if not dumped[rootPath] then dumped[rootPath] = true; log("map of", gamePath); dumpTree(gameFrame or top) end
             else
                 root = nil
             end
@@ -355,7 +430,7 @@ while stillCurrent() do
     end
     if (root ~= nil) ~= wasFound then
         wasFound = root ~= nil
-        if not wasFound then log("Neon Pulse not open"); notes = {}; firstGap = {} end
+        if not wasFound then log("Neon Pulse not open"); notes = {}; firstGap = {}; playfields = {} end
     end
 
     if root then
