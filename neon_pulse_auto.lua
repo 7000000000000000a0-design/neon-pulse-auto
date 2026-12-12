@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v4"
+local VERSION = "v5"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -34,7 +34,11 @@ local function stillCurrent() return G.NeonPulseRunId == RUN_ID end
 -- (~0.06 s before it closes: Matcha's reads lag the game a little)
 local FIRE_RATIO = 0.04
 local FIRE_MIN_GAP = 3       -- px: always fire once the ring is this close
-local MOVE_SETTLE = 0.008    -- s between moving the mouse and clicking
+-- v5: the v4 log showed about half the clicks never reached their note
+-- (no pop, the ring sat closed until it expired): 8ms after moving, Roblox
+-- still had the old cursor position. Now the cursor is parked on the next
+-- note early, and a click waits until the cursor has been there this long.
+local MOVE_SETTLE = 0.04
 local DEBUG = true
 
 -------------------------------------------------------------------------------
@@ -202,11 +206,21 @@ local function checkAim(t)
 end
 
 local clicks = 0
-local function clickAt(gx, gy, t)
+local aimX, aimY, aimT = nil, nil, 0
+local function moveTo(gx, gy)
     local sx, sy = math.floor(gx + offX + 0.5), math.floor(gy + offY + 0.5)
-    if type(mousemoveabs) == "function" then
-        pcall(mousemoveabs, sx, sy)
-        local untilT = clock() + MOVE_SETTLE
+    if aimX and math.abs(aimX - sx) <= 2 and math.abs(aimY - sy) <= 2 then return sx, sy end
+    if type(mousemoveabs) == "function" then pcall(mousemoveabs, sx, sy) end
+    aimX, aimY, aimT = sx, sy, clock()
+    return sx, sy
+end
+
+local function clickAt(gx, gy, t)
+    local sx, sy = moveTo(gx, gy)
+    -- wait until the cursor has been on the note long enough
+    local untilT = aimT + MOVE_SETTLE
+    if clock() < untilT then
+        log(string.format("  waited %.0fms for the cursor to settle", (untilT - clock()) * 1000))
         while clock() < untilT do end
     end
     local ok = false
@@ -340,6 +354,15 @@ local function step(field, t)
             end
         end
     end
+
+    -- park the cursor on the next note to close (the unclicked one with the
+    -- smallest ring), so it is already there when the click comes
+    local nextNote
+    for _, c in ipairs(circles) do
+        local n = notes[c.id]
+        if not n.clicked and n.ringSeen == t and (not nextNote or n.ring < nextNote.ring) then nextNote = n end
+    end
+    if nextNote then moveTo(nextNote.cx, nextNote.cy) end
 
     if #circles > 0 and traceLines < 6000 and t - (G.NeonPulseTraceAt or 0) > 0.03 then
         G.NeonPulseTraceAt = t
