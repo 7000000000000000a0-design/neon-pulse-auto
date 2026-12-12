@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v3"
+local VERSION = "v4"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -188,7 +188,12 @@ local function checkAim(t)
     pendingCheck = nil
     if not cx then return end
     local ex, ey = p.gx - cx, p.gy - cy
-    if math.abs(ex) < 400 and math.abs(ey) < 400 and (math.abs(ex) > 2 or math.abs(ey) > 2) then
+    -- v4: log only. In the v3 log the aim was within 1px, then a cursor
+    -- read taken while the mouse was moved "corrected" it 300px off.
+    if math.abs(ex) > 3 or math.abs(ey) > 3 then
+        log("cursor landed", math.floor(ex), math.floor(ey), "px from the target (not corrected)")
+    end
+    if false then
         -- half-step toward the measured error (cursor reads can be stale)
         offX = offX + ex * 0.5
         offY = offY + ey * 0.5
@@ -273,6 +278,18 @@ local function readField(field, t)
     return items
 end
 
+-- score and accuracy labels (NeonPulse.TextLabel "1,800" and "100.00%"),
+-- logged after each click so the log shows whether clicks hit
+local function scoreText()
+    if not gameFrame then return "?" end
+    local parts = {}
+    for _, ch in ipairs(children(gameFrame)) do
+        local text = get(ch, "Text")
+        if type(text) == "string" and (text:match("^[%d,]+$") or text:match("^[%d.]+%%$")) then parts[#parts + 1] = text end
+    end
+    return table.concat(parts, " ")
+end
+
 local function step(field, t)
     local items = readField(field, t)
     local circles, rings = {}, {}
@@ -308,11 +325,14 @@ local function step(field, t)
             if ring and ring.w <= fireAt then
                 why = string.format("ring %.0f / circle %.0f", ring.w, c.w)
             elseif not ring and n.ringSeen and t - n.ringSeen < 0.3 and n.ring
-                and n.ring - c.w < math.max(30, travel * 0.4) then
+                and n.ring - c.w < math.max(20, travel * 0.1) then
+                -- v4: only if the ring was nearly closed (v3 clicked a note
+                -- whose ring vanished at 302/182, far too early)
                 why = string.format("ring gone (last %.0f / circle %.0f)", n.ring, c.w)
             end
             if why then
                 local ok, sx, sy = clickAt(c.cx, c.cy, t)
+                n.scoreBefore = scoreText()
                 n.clicked = t
                 log(string.format("%.3f", t), "click note", n.number, why, "ring start", n.startRing and math.floor(n.startRing),
                     "seen for", string.format("%.2f", t - n.firstSeen), "at", math.floor(c.cx), math.floor(c.cy),
@@ -321,7 +341,8 @@ local function step(field, t)
         end
     end
 
-    if #circles > 0 and traceLines < 6000 then
+    if #circles > 0 and traceLines < 6000 and t - (G.NeonPulseTraceAt or 0) > 0.03 then
+        G.NeonPulseTraceAt = t
         traceLines = traceLines + 1
         local parts = {}
         for _, c in ipairs(circles) do
@@ -333,6 +354,10 @@ local function step(field, t)
     end
 
     for id, n in pairs(notes) do
+        if n.clicked and not n.judged and t - n.clicked > 0.25 then
+            n.judged = true
+            log("  note", n.number, "score before", n.scoreBefore, "after", scoreText())
+        end
         if t - n.seen > 0.5 then
             if not n.clicked then
                 log(string.format("%.3f", t), "MISSED note", n.number, "seen", string.format("%.2f", n.seen - n.firstSeen),
