@@ -22,7 +22,7 @@
   Writes a log to <matcha workspace>/neon_pulse_log.txt
 ]]
 
-local VERSION = "v5"
+local VERSION = "v6"
 
 -- one copy at a time: starting a new copy stops the older one
 local G = (type(getgenv) == "function" and getgenv()) or _G
@@ -39,6 +39,13 @@ local FIRE_MIN_GAP = 3       -- px: always fire once the ring is this close
 -- still had the old cursor position. Now the cursor is parked on the next
 -- note early, and a click waits until the cursor has been there this long.
 local MOVE_SETTLE = 0.04
+-- v6: the v5 log showed clicks still missing (6 of 16, none in the fast
+-- part): right after clicking, the cursor was moved on to the next note,
+-- and Roblox handled the click on its next frame with the cursor already
+-- gone. Keep the cursor still this long after each click, and hold the
+-- button down briefly instead of a same-instant click.
+local CLICK_HOLD = 0.025
+local STAY_AFTER = 0.06
 local DEBUG = true
 
 -------------------------------------------------------------------------------
@@ -207,8 +214,10 @@ end
 
 local clicks = 0
 local aimX, aimY, aimT = nil, nil, 0
+local stayUntil = 0
 local function moveTo(gx, gy)
     local sx, sy = math.floor(gx + offX + 0.5), math.floor(gy + offY + 0.5)
+    if clock() < stayUntil then return sx, sy end -- a click is still being handled
     if aimX and math.abs(aimX - sx) <= 2 and math.abs(aimY - sy) <= 2 then return sx, sy end
     if type(mousemoveabs) == "function" then pcall(mousemoveabs, sx, sy) end
     aimX, aimY, aimT = sx, sy, clock()
@@ -216,6 +225,7 @@ local function moveTo(gx, gy)
 end
 
 local function clickAt(gx, gy, t)
+    while clock() < stayUntil do end -- the previous click is still being handled
     local sx, sy = moveTo(gx, gy)
     -- wait until the cursor has been on the note long enough
     local untilT = aimT + MOVE_SETTLE
@@ -224,15 +234,17 @@ local function clickAt(gx, gy, t)
         while clock() < untilT do end
     end
     local ok = false
-    if type(mouse1click) == "function" then
-        ok = pcall(mouse1click)
-    elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+    if type(mouse1press) == "function" and type(mouse1release) == "function" then
         ok = pcall(mouse1press)
-        wait_()
+        local holdUntil = clock() + CLICK_HOLD
+        while clock() < holdUntil do end
         pcall(mouse1release)
+    elseif type(mouse1click) == "function" then
+        ok = pcall(mouse1click)
     end
+    stayUntil = clock() + STAY_AFTER
     clicks = clicks + 1
-    pendingCheck = { gx = gx, gy = gy, at = t }
+    pendingCheck = nil
     return ok, sx, sy
 end
 
